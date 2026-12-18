@@ -1,0 +1,83 @@
+---
+name: Version bump
+
+# Runs after a PR is merged, because a merge is a push to main.
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vbump-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  vbump:
+    name: Bump version
+    runs-on: ubuntu-latest
+    # Loop guard: ignore the bump commit this workflow creates.
+    if: |
+      !(contains(github.event.head_commit.message, '[skip vbump]') ||
+        contains(github.event.head_commit.message, '[skip actions]'))
+    container:
+      image: docker.io/rocker/tidyverse:latest
+
+    steps:
+      # Use REPO_GITHUB_TOKEN (a PAT from a bot/admin user) if it exists, so the
+      # push can get past branch protection on main. Otherwise use GITHUB_TOKEN.
+      - name: Setup token
+        id: github-token
+        run: |
+          if [ -z "${{ secrets.REPO_GITHUB_TOKEN }}" ]; then
+            echo "REPO_GITHUB_TOKEN is empty. Using GITHUB_TOKEN."
+            echo "token=${{ secrets.GITHUB_TOKEN }}" >> $GITHUB_OUTPUT
+          else
+            echo "Using REPO_GITHUB_TOKEN."
+            echo "token=${{ secrets.REPO_GITHUB_TOKEN }}" >> $GITHUB_OUTPUT
+          fi
+        shell: bash
+
+      # Needed when a deploy key is used (git talks to GitHub over SSH).
+      # Does nothing if ssh is already installed.
+      - name: Ensure SSH client is installed
+        run: command -v ssh || (apt-get update && apt-get install -y openssh-client)
+        shell: bash
+
+      # If DEPLOY_KEY is set, checkout and the final push use SSH with that key
+      # (works with a ruleset that lets the deploy key bypass). If it is empty,
+      # checkout falls back to the token above.
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          token: ${{ steps.github-token.outputs.token }}
+          ssh-key: ${{ secrets.DEPLOY_KEY }}
+
+      # 0.0.0.9000 -> 0.0.0.9001
+      - name: Bump version in DESCRIPTION
+        run: desc::desc_bump_version("dev", normalize = TRUE)
+        shell: Rscript {0}
+
+      - name: Bump version in NEWS.md
+        run: |
+          git config --global --add safe.directory $(pwd)
+          DESC_VERSION=$(R --slave -e 'cat(paste(desc::desc_get_version()))' | tr -d '\n' | xargs)
+          # Version in the first heading, e.g. "# vbumpGHtest 0.0.0.9000"
+          NEWS_VERSION=$(awk '/^#+ /{print $3; exit}' NEWS.md | tr -d '\n' | xargs)
+          sed -i "0,/$NEWS_VERSION/s/$NEWS_VERSION/$DESC_VERSION/" NEWS.md
+          echo "NEW_PKG_VERSION=${DESC_VERSION}" >> $GITHUB_ENV
+        shell: bash
+
+      - name: Commit and push changes
+        if: ${{ env.NEW_PKG_VERSION }}
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "[skip actions] Bump version to ${{ env.NEW_PKG_VERSION }}"
+          file_pattern: "NEWS.md DESCRIPTION"
+          commit_user_name: github-actions
+          commit_user_email: >-
+            41898282+github-actions[bot]@users.noreply.github.com
